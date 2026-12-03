@@ -23,6 +23,7 @@ import com.xzavier0722.mc.plugin.slimefun4.storage.util.InvStorageUtils;
 import com.xzavier0722.mc.plugin.slimefun4.storage.util.LocationUtils;
 import io.github.thebusybiscuit.slimefun4.api.items.SlimefunItem;
 import io.github.thebusybiscuit.slimefun4.implementation.Slimefun;
+import java.lang.ref.WeakReference;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -65,6 +66,8 @@ public class BlockDataController extends ADataController {
      * Cached chunk data.
      */
     private final Map<String, SlimefunChunkData> loadedChunk;
+
+    private final Map<String, WeakReference<World>> activeWorlds = new ConcurrentHashMap<>();
     /**
      * Cached universal data entries.
      */
@@ -110,6 +113,7 @@ public class BlockDataController extends ADataController {
     public void init(IDataSourceAdapter<?> dataAdapter, int maxReadThread, int maxWriteThread) {
         super.init(dataAdapter, maxReadThread, maxWriteThread);
         this.chunkDataLoadMode = Slimefun.getDatabaseManager().getChunkDataLoadMode();
+        Bukkit.getWorlds().forEach(this::observeWorldLoad);
         initLoadData();
     }
 
@@ -200,7 +204,11 @@ public class BlockDataController extends ADataController {
             throw new IllegalArgumentException("Cannot create normal block data on UniversalBlock!");
         }
 
-        var re = getChunkDataCache(l.getChunk(), true).createBlockData(l, sfId);
+        var chunkData = getChunkDataCache(l, true);
+        if (chunkData == null) {
+            throw new IllegalStateException("Cannot create Slimefun block data for an unloaded world");
+        }
+        var re = chunkData.createBlockData(l, sfId);
         if (Slimefun.getRegistry().getTickerBlocks().contains(sfId)) {
             Slimefun.getTickerTask().enableTicker(l);
         }
@@ -333,7 +341,11 @@ public class BlockDataController extends ADataController {
     public void removeBlock(Location l) {
         checkDestroy();
 
-        var removed = getChunkDataCache(l.getChunk(), true).removeBlockData(l);
+        var chunkData = getChunkDataCache(l, true);
+        if (chunkData == null) {
+            return;
+        }
+        var removed = chunkData.removeBlockData(l);
 
         if (removed == null) {
             removeUniversalBlockData(l);
@@ -365,7 +377,11 @@ public class BlockDataController extends ADataController {
     public void removeBlockData(Location l) {
         checkDestroy();
 
-        var removed = getChunkDataCache(l.getChunk(), true).removeBlockData(l);
+        var chunkData = getChunkDataCache(l, true);
+        if (chunkData == null) {
+            return;
+        }
+        var removed = chunkData.removeBlockData(l);
 
         if (removed == null || !removed.isDataLoaded()) {
             return;
@@ -482,6 +498,9 @@ public class BlockDataController extends ADataController {
     }
 
     private SlimefunBlockData loadBlockData(Location l) {
+        if (getRegisteredWorld(l) == null) {
+            return null;
+        }
         var lKey = LocationUtils.getLocKey(l);
         var key = new RecordKey(DataScope.BLOCK_RECORD);
         key.addCondition(FieldKey.LOCATION, lKey);
@@ -493,6 +512,9 @@ public class BlockDataController extends ADataController {
         if (re != null) {
             // fix issue #935
             SlimefunChunkData chunkData = getChunkDataCache(l, true);
+            if (chunkData == null) {
+                return null;
+            }
             chunkData.addBlockCacheInternal(re, false);
             re = chunkData.getBlockCacheInternal(lKey);
         }
@@ -534,7 +556,13 @@ public class BlockDataController extends ADataController {
      * @return {@link SlimefunBlockData}
      */
     public SlimefunBlockData getBlockDataFromCache(Location l) {
-        return getBlockDataFromCache(LocationUtils.getChunkKey(l), LocationUtils.getLocKey(l));
+        checkDestroy();
+        var world = getRegisteredWorld(l);
+        if (world == null) {
+            return null;
+        }
+        var chunkData = findCachedChunk(LocationUtils.getChunkKey(l), world);
+        return chunkData == null ? null : chunkData.getBlockCacheInternal(LocationUtils.getLocKey(l));
     }
 
     /**
@@ -665,7 +693,19 @@ public class BlockDataController extends ADataController {
     }
 
     private void move(SlimefunBlockData blockData, Location target) {
-        if (LocationUtils.isSameLoc(blockData.getLocation(), target)) {
+        var source = blockData.getLocation();
+        if (getRegisteredWorld(source) == null
+                || getRegisteredWorld(target) == null
+                || LocationUtils.isSameLoc(source, target)) {
+            return;
+        }
+
+        var sourceChunk = source.getChunk();
+        var targetChunk = target.getChunk();
+        var sourceData = getChunkDataCache(sourceChunk, false);
+        var sameChunk = LocationUtils.isSameChunk(sourceChunk, targetChunk);
+        var targetData = sameChunk && sourceData != null ? sourceData : getChunkDataCache(targetChunk, true);
+        if (targetData == null) {
             return;
         }
 
@@ -684,24 +724,17 @@ public class BlockDataController extends ADataController {
         }
 
         try {
-            var chunk = blockData.getLocation().getChunk();
-            var chunkData = getChunkDataCache(chunk, false);
-            if (chunkData != null) {
-                chunkData.removeBlockDataCacheInternal(blockData.getKey());
+            if (sourceData != null) {
+                sourceData.removeBlockDataCacheInternal(blockData.getKey());
             }
 
             var newBlockData = new SlimefunBlockData(target, blockData);
             var key = new RecordKey(DataScope.BLOCK_RECORD);
-            if (LocationUtils.isSameChunk(blockData.getLocation().getChunk(), target.getChunk())) {
-                if (chunkData == null) {
-                    chunkData = getChunkDataCache(chunk, true);
-                }
+            if (sameChunk) {
                 key.addField(FieldKey.CHUNK);
-            } else {
-                chunkData = getChunkDataCache(target.getChunk(), true);
             }
 
-            chunkData.addBlockCacheInternal(newBlockData, true);
+            targetData.addBlockCacheInternal(newBlockData, true);
 
             if (menu != null) {
                 newBlockData.setBlockMenu(new BlockMenu(menu.getPreset(), target, menu.getInventory()));
@@ -712,7 +745,7 @@ public class BlockDataController extends ADataController {
 
             var data = new RecordSet();
             data.put(FieldKey.LOCATION, newBlockData.getKey());
-            data.put(FieldKey.CHUNK, chunkData.getKey());
+            data.put(FieldKey.CHUNK, targetData.getKey());
             data.put(FieldKey.SLIMEFUN_ID, blockData.getSfId());
             var scopeKey = new LocationKey(DataScope.NONE, blockData.getLocation());
             synchronized (delayedWriteTasks) {
@@ -780,12 +813,6 @@ public class BlockDataController extends ADataController {
         }
     }
 
-    private SlimefunBlockData getBlockDataFromCache(String cKey, String lKey) {
-        checkDestroy();
-        var chunkData = loadedChunk.get(cKey);
-        return chunkData == null ? null : chunkData.getBlockCacheInternal(lKey);
-    }
-
     public void loadChunk(Chunk chunk, boolean isNewChunk) {
         loadChunk(chunk, isNewChunk, false);
     }
@@ -793,6 +820,32 @@ public class BlockDataController extends ADataController {
     public void loadChunk(Chunk chunk, boolean isNewChunk, boolean forceReadData) {
         checkDestroy();
         var chunkData = getChunkDataCache(chunk, true);
+        if (chunkData != null) {
+            loadChunk(chunkData, isNewChunk, forceReadData, chunk.getWorld());
+        }
+    }
+
+    private void loadChunk(SlimefunChunkData chunkData, boolean isNewChunk, boolean forceReadData, World world) {
+        if (!chunkData.beginRecordLoad()) {
+            return;
+        }
+        try {
+            loadChunkRecords(chunkData, isNewChunk, forceReadData, world);
+        } catch (IllegalStateException failure) {
+            if (!chunkData.isDiscarded()) {
+                throw failure;
+            }
+        } finally {
+            chunkData.endRecordLoad();
+            if (!isRegisteredWorld(chunkData.getOwner())) {
+                loadedChunk.computeIfPresent(
+                        chunkData.getKey(),
+                        (key, current) -> current == chunkData && current.discardIfPristine() ? null : current);
+            }
+        }
+    }
+
+    private void loadChunkRecords(SlimefunChunkData chunkData, boolean isNewChunk, boolean forceReadData, World world) {
         // what if the database already contains data here but the WORLD CHUNK is newly generated
 
         // escape all return if forceRead Flag is true
@@ -807,7 +860,7 @@ public class BlockDataController extends ADataController {
             // not force loading
             if (isNewChunk) {
                 chunkData.setIsDataLoaded(true);
-                Bukkit.getPluginManager().callEvent(new SlimefunChunkDataLoadEvent(chunkData));
+                finishChunkRecordLoad(chunkData, world);
                 return;
             }
 
@@ -833,8 +886,8 @@ public class BlockDataController extends ADataController {
                 return;
             }
 
-            var cache = getBlockDataFromCache(chunkData.getKey(), lKey);
-            var blockData = cache == null ? new SlimefunBlockData(LocationUtils.toLocation(lKey), sfId) : cache;
+            var cache = chunkData.getBlockCacheInternal(lKey);
+            var blockData = cache == null ? new SlimefunBlockData(LocationUtils.toLocation(lKey, world), sfId) : cache;
             chunkData.addBlockCacheInternal(blockData, false);
 
             if (sfItem.loadDataByDefault()) {
@@ -842,7 +895,23 @@ public class BlockDataController extends ADataController {
             }
         });
 
-        Bukkit.getPluginManager().callEvent(new SlimefunChunkDataLoadEvent(chunkData));
+        finishChunkRecordLoad(chunkData, world);
+    }
+
+    private void finishChunkRecordLoad(SlimefunChunkData chunkData, World world) {
+        chunkData.finishRecordLoad();
+        if (Bukkit.isPrimaryThread()) {
+            publishChunkRecordLoad(chunkData, world);
+        } else {
+            var requestedWorld = new WeakReference<>(world);
+            Slimefun.runSync(() -> publishChunkRecordLoad(chunkData, requestedWorld.get()));
+        }
+    }
+
+    private void publishChunkRecordLoad(SlimefunChunkData chunkData, @Nullable World world) {
+        if (!chunkData.isDiscarded() && isRegisteredWorld(world)) {
+            Bukkit.getPluginManager().callEvent(new SlimefunChunkDataLoadEvent(chunkData));
+        }
     }
 
     public void loadWorld(World world) {
@@ -1144,18 +1213,45 @@ public class BlockDataController extends ADataController {
         return getChunkDataCache(chunk, false);
     }
 
+    /**
+     * Gets cached or persisted chunk data. If the requested world is no longer
+     * registered, the future completes without a result.
+     */
     public CompletableFuture<SlimefunChunkData> getChunkDataAsync(Chunk chunk) {
         checkDestroy();
         SlimefunChunkData cdata = getChunkDataCache(chunk, true);
-        if (cdata.isDataLoaded()) {
+        if (cdata == null || cdata.isDataLoaded()) {
             return CompletableFuture.completedFuture(cdata);
         }
-        return CompletableFuture.runAsync(() -> loadChunk(chunk, false), readExecutor)
-                .thenApply((v) -> getChunkDataCache(chunk, false));
+        var world = new WeakReference<>(chunk.getWorld());
+        return CompletableFuture.supplyAsync(() -> readRequestedChunk(cdata, world), readExecutor);
     }
 
     public void getChunkDataAsync(Chunk chunk, IAsyncReadCallback<SlimefunChunkData> callback) {
-        scheduleReadTask(() -> invokeCallback(callback, getChunkData(chunk)));
+        checkDestroy();
+        var chunkData = getChunkDataCache(chunk, true);
+        var world = new WeakReference<>(chunk.getWorld());
+        scheduleReadTask(() -> {
+            var result = readRequestedChunk(chunkData, world);
+            if (callback != null) {
+                dispatchCallback(callback, () -> {
+                    if (result == null || !isRegisteredWorld(world.get())) {
+                        callback.onResultNotFound();
+                    } else {
+                        callback.onResult(result);
+                    }
+                });
+            }
+        });
+    }
+
+    private SlimefunChunkData readRequestedChunk(SlimefunChunkData chunkData, WeakReference<World> world) {
+        var requested = world.get();
+        if (chunkData == null || !isRegisteredWorld(requested)) {
+            return null;
+        }
+        loadChunk(chunkData, false, false, requested);
+        return isRegisteredWorld(requested) ? chunkData : null;
     }
 
     public void saveAllBlockInventories() {
@@ -1214,6 +1310,39 @@ public class BlockDataController extends ADataController {
 
     public Set<SlimefunChunkData> getAllLoadedChunkData() {
         return new HashSet<>(loadedChunk.values());
+    }
+
+    /**
+     * Discards only previously untouched, completely loaded cache entries for a confirmed world unload.
+     * The queued cleanup never deletes storage records.
+     */
+    public void observeWorldUnload(World world) {
+        var worldName = world.getName();
+        var unloading = new WeakReference<>(world);
+        // The event runs before Bukkit has actually removed the world.
+        Slimefun.runSync(() -> {
+            var oldWorld = unloading.get();
+            if (oldWorld == null || !isRegisteredWorld(oldWorld)) {
+                activeWorlds.computeIfPresent(worldName, (key, active) -> active.get() == oldWorld ? null : active);
+                if (oldWorld != null) {
+                    scheduleReadTask(() -> discardPristineChunks(unloading));
+                }
+            }
+        });
+    }
+
+    /**
+     * Publishes the exact world instance to asynchronous readers.
+     */
+    public void observeWorldLoad(World world) {
+        activeWorlds.put(world.getName(), new WeakReference<>(world));
+    }
+
+    private void discardPristineChunks(WeakReference<World> unloading) {
+        var world = unloading.get();
+        if (world != null && !isRegisteredWorld(world)) {
+            loadedChunk.values().removeIf(chunk -> chunk.belongsTo(world) && chunk.discardIfPristine());
+        }
     }
 
     public void removeAllDataInChunk(Chunk chunk) {
@@ -1516,25 +1645,68 @@ public class BlockDataController extends ADataController {
     }
 
     private SlimefunChunkData getChunkDataCache(Chunk chunk, boolean createOnNotExists) {
-        return createOnNotExists
-                ? loadedChunk.computeIfAbsent(LocationUtils.getChunkKey(chunk), k -> {
-                    var re = new SlimefunChunkData(chunk);
-                    if (chunkDataLoadMode.readCacheOnly()) {
-                        re.setIsDataLoaded(true);
-                    }
-                    return re;
-                })
-                : loadedChunk.get(LocationUtils.getChunkKey(chunk));
+        var world = chunk.getWorld();
+        if (!isRegisteredWorld(world)) {
+            return null;
+        }
+        var key = LocationUtils.getChunkKey(chunk);
+        var cached = findCachedChunk(key, world);
+        if (cached != null) {
+            return cached;
+        }
+        if (!createOnNotExists) {
+            return null;
+        }
+        var data = loadedChunk.compute(key, (k, current) -> {
+            if (!isRegisteredWorld(world)) {
+                return current;
+            }
+            if (current != null && (current.belongsTo(world) || !current.discardForReplacement())) {
+                return current;
+            }
+            var created = new SlimefunChunkData(chunk);
+            if (chunkDataLoadMode.readCacheOnly()) {
+                created.setIsDataLoaded(true);
+                created.finishRecordLoad();
+            }
+            return created;
+        });
+        return data != null && (data.belongsTo(world) || data.hasBeenUsed()) && isRegisteredWorld(world) ? data : null;
     }
 
     // Fixed #935: use cache chunk data to generate chunkKey by location first.
     private SlimefunChunkData getChunkDataCache(Location loc, boolean createOnNotExists) {
-        var re = loadedChunk.get(LocationUtils.getChunkKey(loc));
-        if (re != null) {
-            return re;
-        } else {
-            // If cache not exists, use `getChunkDataCache` and trigger chunk loading
-            return getChunkDataCache(loc.getChunk(), createOnNotExists);
+        var world = getRegisteredWorld(loc);
+        if (world == null) {
+            return null;
+        }
+        var data = findCachedChunk(LocationUtils.getChunkKey(loc), world);
+        return data == null ? getChunkDataCache(loc.getChunk(), createOnNotExists) : data;
+    }
+
+    @Nullable private SlimefunChunkData findCachedChunk(String key, World world) {
+        var data = loadedChunk.get(key);
+        return data != null && (data.belongsTo(world) || data.hasBeenUsed()) ? data : null;
+    }
+
+    private boolean isRegisteredWorld(@Nullable World world) {
+        if (world == null) {
+            return false;
+        }
+        if (Bukkit.isPrimaryThread()) {
+            return Bukkit.getWorld(world.getName()) == world;
+        }
+        var active = activeWorlds.get(world.getName());
+        return active != null && active.get() == world;
+    }
+
+    @Nullable private World getRegisteredWorld(Location location) {
+        try {
+            var world = location.getWorld();
+            return isRegisteredWorld(world) ? world : null;
+        } catch (IllegalArgumentException ex) {
+            // Bukkit's Location holds a weak world reference and rejects a cleared reference.
+            return null;
         }
     }
 

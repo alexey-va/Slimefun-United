@@ -32,6 +32,13 @@ public class LocationUtils {
     }
 
     public static Location toLocation(String lKey) {
+        return toLocation(lKey, null);
+    }
+
+    /**
+     * Resolves a stored location in an already selected world instance.
+     */
+    public static Location toLocation(String lKey, World world) {
         if (lKey == null || lKey.isEmpty()) {
             return null;
         }
@@ -40,7 +47,7 @@ public class LocationUtils {
             var strArr = lKey.split(";");
             var loc = strArr[1].split(":");
             return new Location(
-                    Bukkit.getWorld(strArr[0]),
+                    world == null ? Bukkit.getWorld(strArr[0]) : world,
                     Double.parseDouble(loc[0]),
                     Double.parseDouble(loc[1]),
                     Double.parseDouble(loc[2]));

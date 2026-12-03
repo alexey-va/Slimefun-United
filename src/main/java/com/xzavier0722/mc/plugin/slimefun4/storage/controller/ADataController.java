@@ -245,7 +245,10 @@ public abstract class ADataController {
         } else {
             cb = () -> callback.onResult(result);
         }
+        dispatchCallback(callback, cb);
+    }
 
+    protected void dispatchCallback(IAsyncReadCallback<?> callback, Runnable cb) {
         if (callback.runOnMainThread()) {
             Slimefun.runSync(cb);
         } else {

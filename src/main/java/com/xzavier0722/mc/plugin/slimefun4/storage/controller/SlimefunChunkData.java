@@ -14,6 +14,7 @@ import me.mrCookieSlime.Slimefun.api.inventory.BlockMenuPreset;
 import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
 import org.bukkit.Location;
+import org.bukkit.World;
 
 /**
  * Container used by Slimefun to store all block data within a chunk.
@@ -22,8 +23,12 @@ public class SlimefunChunkData extends ADataContainer {
     private static final SlimefunBlockData INVALID_BLOCK_DATA = new SlimefunBlockData(
             new Location(Bukkit.getWorlds().get(0), Double.MAX_VALUE, Double.MAX_VALUE, Double.MAX_VALUE),
             "INVALID_BLOCK_DATA_SF_KEY");
-    private final Chunk chunk;
+    private volatile Chunk chunk;
     private final Map<String, SlimefunBlockData> sfBlocks;
+    private boolean recordLoadAttempted;
+    private boolean recordsLoaded;
+    private int loading;
+    private boolean used;
 
     @ParametersAreNonnullByDefault
     SlimefunChunkData(Chunk chunk) {
@@ -32,14 +37,86 @@ public class SlimefunChunkData extends ADataContainer {
         sfBlocks = new ConcurrentHashMap<>();
     }
 
+    /**
+     * Gets this view's chunk handle.
+     *
+     * @throws IllegalStateException if this empty view was discarded after its world unloaded
+     */
     @Nonnull
     public Chunk getChunk() {
+        var chunk = this.chunk;
+        if (chunk == null) {
+            throw new IllegalStateException("Chunk view was discarded after its world unloaded: " + getKey());
+        }
         return chunk;
+    }
+
+    boolean belongsTo(World world) {
+        var chunk = this.chunk;
+        return chunk != null && chunk.getWorld() == world;
+    }
+
+    @Nullable World getOwner() {
+        var chunk = this.chunk;
+        return chunk == null ? null : chunk.getWorld();
+    }
+
+    boolean isDiscarded() {
+        return chunk == null;
+    }
+
+    synchronized boolean beginRecordLoad() {
+        if (chunk == null) {
+            return false;
+        }
+        recordLoadAttempted = true;
+        loading++;
+        return true;
+    }
+
+    synchronized void finishRecordLoad() {
+        recordsLoaded = true;
+    }
+
+    synchronized void endRecordLoad() {
+        loading--;
+    }
+
+    synchronized boolean discardIfPristine() {
+        // isDataLoaded is set before BLOCK_RECORD loading finishes. An unused
+        // placeholder can be discarded before any read starts, or after a full read.
+        // Keep previously used data even when it is now empty: a write may be queued.
+        if (loading != 0 || (recordLoadAttempted && !recordsLoaded)) {
+            return false;
+        }
+        return discardForReplacement();
+    }
+
+    // A replacement world can read the durable records itself. Cancel an obsolete
+    // read only until the first cached mutation; delayed writes keep their owner.
+    synchronized boolean discardForReplacement() {
+        if (used) {
+            return false;
+        }
+        chunk = null;
+        return true;
+    }
+
+    synchronized boolean hasBeenUsed() {
+        return used;
+    }
+
+    private synchronized void markUsed() {
+        if (chunk == null) {
+            throw new IllegalStateException("Discarded chunk data cannot be modified: " + getKey());
+        }
+        used = true;
     }
 
     @Nonnull
     @ParametersAreNonnullByDefault
     public SlimefunBlockData createBlockData(Location l, String sfId) {
+        markUsed();
         var lKey = LocationUtils.getLocKey(l);
         if (getBlockCacheInternal(lKey) != null) {
             throw new IllegalStateException("There already a block in this location: " + lKey);
@@ -72,6 +149,7 @@ public class SlimefunChunkData extends ADataContainer {
             if (isDataLoaded()) {
                 return null;
             }
+            markUsed();
             sfBlocks.put(lKey, INVALID_BLOCK_DATA);
         }
         Slimefun.getDatabaseManager().getBlockDataController().removeBlockDirectly(l);
@@ -79,6 +157,7 @@ public class SlimefunChunkData extends ADataContainer {
     }
 
     void addBlockCacheInternal(SlimefunBlockData data, boolean override) {
+        markUsed();
         if (override) {
             sfBlocks.put(data.getKey(), data);
         } else {
@@ -98,6 +177,7 @@ public class SlimefunChunkData extends ADataContainer {
     }
 
     void removeAllCacheInternal() {
+        markUsed();
         sfBlocks.clear();
     }
 
@@ -106,7 +186,13 @@ public class SlimefunChunkData extends ADataContainer {
     }
 
     SlimefunBlockData removeBlockDataCacheInternal(String lKey) {
-        var re = isDataLoaded() ? sfBlocks.remove(lKey) : sfBlocks.put(lKey, INVALID_BLOCK_DATA);
+        SlimefunBlockData re;
+        if (isDataLoaded()) {
+            re = sfBlocks.remove(lKey);
+        } else {
+            markUsed();
+            re = sfBlocks.put(lKey, INVALID_BLOCK_DATA);
+        }
         return re == INVALID_BLOCK_DATA ? null : re;
     }
 
@@ -134,5 +220,11 @@ public class SlimefunChunkData extends ADataContainer {
         if (isDataLoaded) {
             sfBlocks.entrySet().removeIf(entry -> entry.getValue() == INVALID_BLOCK_DATA);
         }
+    }
+
+    @Override
+    protected void setCacheInternal(String key, String val, boolean override) {
+        markUsed();
+        super.setCacheInternal(key, val, override);
     }
 }

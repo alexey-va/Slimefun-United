@@ -173,7 +173,11 @@ public class ResourceManager {
                 .getChunkDataAsync(world.getChunkAt(x, z))
                 // fix issue 1147 : when chunkdata is loaded, this cf method will return completedFuture and data will
                 // be updated at current thread to avoid async readwrite on supply numbers
-                .thenAccept(result -> result.setData(key, String.valueOf(value)));
+                .thenAccept(result -> {
+                    if (result != null) {
+                        result.setData(key, String.valueOf(value));
+                    }
+                });
     }
 
     /**
